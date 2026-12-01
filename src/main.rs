@@ -211,6 +211,7 @@ fn main() -> anyhow::Result<()> {
     bss_data.config.pref64.in6_u.u6_addr8 = args.prefix.address.octets();
     bss_data.config.pref64_len = args.prefix.prefix_length;
     bss_data.config.untranslatable_v4.s_addr = args.untranslatable_v4.to_bits().to_be();
+    bss_data.config.is_veth = MaybeUninit::new(args.veth);
 
     if args.veth {
         TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
