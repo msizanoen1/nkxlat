@@ -27,6 +27,8 @@ fn main() {
             OsStr::new("src/bpf/include"),
             OsStr::new("-D"),
             OsStr::new("NKXLAT"),
+            OsStr::new("-D"),
+            OsStr::new("BPF_NO_PRESERVE_ACCESS_INDEX"),
         ])
         .build_and_generate(&out)
         .expect("bpf compilation failed");
