@@ -10,15 +10,12 @@ libbpf-cargo = "0.27.2"
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 daemonize = "0.5.0"
+futures-util = "0.3.34"
 libbpf-rs = "0.27.2"
-linux-raw-sys = { version = "0.12.1", features = ["netlink"] }
-netlink-bindings = { version = "0.3.5", features = ["rt-link"] }
-netlink-socket2 = "0.3.5"
+rtnetlink = "0.24.0"
 rustix = { version = "1.1.6", features = ["thread"] }
 sd-notify = { path = "third_party/sd-notify" }
-
-[workspace]
-members = ["third_party/sd-notify"]
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
 
 [profile.shipping]
 inherits = "release"

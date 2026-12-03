@@ -4,34 +4,34 @@ use std::{
     mem::MaybeUninit,
     net::{Ipv4Addr, Ipv6Addr},
     os::fd::{AsFd, AsRawFd},
-    ptr,
+    ptr::{NonNull, null},
     str::FromStr,
 };
 
 use anyhow::Context;
 use clap::Parser;
 use daemonize::Daemonize;
+use futures_util::StreamExt;
 use libbpf_rs::{
     AsRawLibbpf, TC_INGRESS, TcHookBuilder,
     libbpf_sys::bpf_program__attach_netkit,
     skel::{OpenSkel, SkelBuilder},
 };
-use linux_raw_sys::netlink::{
-    IFLA_INFO_DATA, IFLA_NETKIT_PEER_INFO, RTM_DELLINK, in6_addr_gen_mode::IN6_ADDR_GEN_MODE_NONE,
-    rtnetlink_groups::RTNLGRP_LINK,
+use rtnetlink::{
+    LinkMessageBuilder, LinkUnspec, MulticastGroup, new_connection, new_multicast_connection,
+    packet_core::{NetlinkMessage, NetlinkPayload},
+    packet_route::{
+        RouteNetlinkMessage,
+        link::{
+            AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoKind, InfoNetkit, InfoVeth,
+            LinkAttribute, LinkHeader, LinkMessage,
+        },
+    },
 };
-use netlink_bindings::{
-    rt_link,
-    traits::NetlinkRequest,
-    utils::{Rec, finalize_nested_header, push_nested_header},
-};
-use netlink_socket2::{MulticastSocketRaw, NetlinkSocket};
 use rustix::thread::{LinkNameSpaceType, UnshareFlags, move_into_link_name_space, unshare_unsafe};
 use sd_notify::NotifyState;
 
 use crate::nkxlat::NkxlatSkelBuilder;
-
-const VETH_INFO_PEER: u16 = 1;
 
 #[derive(Clone, Copy, Debug)]
 struct Pref64 {
@@ -50,8 +50,11 @@ impl FromStr for Pref64 {
             anyhow::format_err!("invalid prefix length {:?}: {}", prefix_length_str, e)
         })?;
         match prefix_length {
-            96 | 64 | 56 | 48 | 40 | 32 => (),
-            _ => anyhow::bail!("unsupported prefix length {}", prefix_length),
+            96 | 64 | 56 | 48 | 40 | 32 => {}
+            _ => anyhow::bail!(
+                "unsupported prefix length {}, requires one of 96, 64, 56, 48, 40, 32",
+                prefix_length
+            ),
         }
         Ok(Self {
             address: address_str.parse().map_err(|e| {
@@ -96,205 +99,193 @@ mod nkxlat {
     include!(concat!(env!("OUT_DIR"), "/nkxlat.skel.rs"));
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
     let system_netns =
         File::open("/proc/self/ns/net").context("unable to open system network namespace")?;
+
+    let (connection, system_handle, _) =
+        new_connection().context("unable to connect to system namespace rtnetlink")?;
+    tokio::spawn(connection);
 
     unsafe {
         unshare_unsafe(UnshareFlags::NEWNET)
             .context("unable to create internal network namespace")?;
     }
 
-    let nkxlat_netns =
-        File::open("/proc/self/ns/net").context("unable to open internal network namespace")?;
+    let (connection, handle, _) =
+        new_connection().context("unable to connect to internal namespace rtnetlink")?;
+    tokio::spawn(connection);
 
-    let mut multicast_sock = MulticastSocketRaw::new(rt_link::PROTONUM)
-        .context("unable to create netlink multicast socket")?;
-    multicast_sock
-        .listen(RTNLGRP_LINK as _)
-        .context("unable to bind netlink multicast socket")?;
+    let (connection, _, mut multicast_receiver) = new_multicast_connection(&[MulticastGroup::Link])
+        .context("unable to connect to internal namespace multicast rtnetlink")?;
+    tokio::spawn(connection);
 
     if !args.veth {
-        let mut request = rt_link::Request::new()
-            .set_create()
-            .op_newlink_do(&rt_link::Ifinfomsg::new());
-        let mut encoder = request
-            .encode()
-            .push_ifname_bytes(args.interface.as_bytes())
-            .nested_linkinfo()
-            .nested_data_netkit();
-        let peer_info_offset = push_nested_header(encoder.as_vec_mut(), IFLA_NETKIT_PEER_INFO as _);
-        encoder
-            .as_vec_mut()
-            .extend_from_slice(rt_link::Ifinfomsg::new().as_slice());
-        rt_link::PushLinkAttrs::new(encoder.as_vec_mut())
-            .push_net_ns_fd(system_netns.as_raw_fd() as _)
-            .push_ifname_bytes(args.interface.as_bytes());
-        finalize_nested_header(encoder.as_vec_mut(), peer_info_offset);
-        drop(encoder);
-
-        if let Err(e) = NetlinkSocket::new()
-            .request(&request)
-            .context("unable to send create interface request")?
-            .recv_ack()
+        match handle
+            .link()
+            .add(
+                LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
+                    .name(&args.interface)
+                    .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
+                        LinkMessageBuilder::<LinkUnspec>::new()
+                            .name(&args.interface)
+                            .setns_by_fd(system_netns.as_raw_fd())
+                            .build(),
+                    )]))
+                    .build(),
+            )
+            .execute()
+            .await
         {
-            if e.as_io_error().kind() == ErrorKind::Unsupported {
-                eprintln!("netkit not supported on this kernel, falling back to veth");
+            Err(rtnetlink::Error::NetlinkError(e))
+                if e.to_io().kind() == ErrorKind::Unsupported =>
+            {
+                eprintln!("netkit unavailable, falling back to veth");
                 args.veth = true;
-            } else {
-                return Err(e).context("unable to create interface");
             }
+            Err(e) => return Err(e).context("unable to create interface"),
+            _ => {}
         }
     }
 
     if args.veth {
-        let mut request = rt_link::Request::new()
-            .set_create()
-            .op_newlink_do(&rt_link::Ifinfomsg {
-                ifi_flags: rt_link::IfinfoFlags::NoArp as u32,
-                ifi_change: rt_link::IfinfoFlags::NoArp as u32,
-                ..Default::default()
-            });
-        let mut encoder = request
-            .encode()
-            .push_ifname_bytes(args.interface.as_bytes())
-            .push_address(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
-            .nested_linkinfo()
-            .push_kind_bytes(b"veth");
-        let data_offset = push_nested_header(encoder.as_vec_mut(), IFLA_INFO_DATA as _);
-        let peer_offset = push_nested_header(encoder.as_vec_mut(), VETH_INFO_PEER);
-        encoder.as_vec_mut().extend_from_slice(
-            rt_link::Ifinfomsg {
-                ifi_flags: rt_link::IfinfoFlags::NoArp as _,
-                ifi_change: rt_link::IfinfoFlags::NoArp as _,
-                ..Default::default()
-            }
-            .as_slice(),
-        );
-        rt_link::PushLinkAttrs::new(encoder.as_vec_mut())
-            .push_net_ns_fd(system_netns.as_raw_fd() as _)
-            .push_ifname_bytes(args.interface.as_bytes())
-            .push_address(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
-        finalize_nested_header(encoder.as_vec_mut(), peer_offset);
-        finalize_nested_header(encoder.as_vec_mut(), data_offset);
-        drop(encoder);
-
-        NetlinkSocket::new()
-            .request(&request)
-            .context("unable to send create interface request")?
-            .recv_ack()
+        handle
+            .link()
+            .add(
+                LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
+                    .name(&args.interface)
+                    .arp(false)
+                    .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+                    .mtu(65535)
+                    .set_info_data(InfoData::Veth(InfoVeth::Peer(
+                        LinkMessageBuilder::<LinkUnspec>::new()
+                            .setns_by_fd(system_netns.as_raw_fd())
+                            .name(&args.interface)
+                            .arp(false)
+                            .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+                            .build(),
+                    )))
+                    .build(),
+            )
+            .execute()
+            .await
             .context("unable to create interface")?;
     }
 
-    let mut request = rt_link::Request::new().op_getlink_do(&rt_link::Ifinfomsg::new());
-    request
-        .encode()
-        .push_ifname_bytes(args.interface.as_bytes());
-    let ifindex = NetlinkSocket::new()
-        .request(&request)
-        .context("unable to send get interface request")?
-        .recv_one()
+    system_handle
+        .link()
+        .change(
+            LinkMessageBuilder::<LinkUnspec>::new()
+                .name(&args.interface)
+                .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
+                    vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
+                )]))
+                .build(),
+        )
+        .execute()
+        .await
+        .context("unable to configure system interface")?;
+
+    let interface_index = handle
+        .link()
+        .get()
+        .match_name(&args.interface)
+        .execute()
+        .next()
+        .await
+        .ok_or_else(|| anyhow::format_err!("interface not found"))?
         .context("unable to get interface")?
-        .0
-        .ifi_index;
+        .header
+        .index;
 
     let mut open_skel = MaybeUninit::uninit();
-    let skel = NkxlatSkelBuilder::default()
+    let mut skel = NkxlatSkelBuilder::default()
         .open(&mut open_skel)
         .context("unable to open BPF object")?
         .load()
         .context("unable to load BPF object")?;
 
-    let bss_data = skel.maps.bss_data.unwrap();
+    let bss_data = skel.maps.bss_data.as_mut().unwrap();
     bss_data.config.pref64.in6_u.u6_addr8 = args.prefix.address.octets();
     bss_data.config.pref64_len = args.prefix.prefix_length;
     bss_data.config.untranslatable_v4.s_addr = args.untranslatable_v4.to_bits().to_be();
     bss_data.config.is_veth = MaybeUninit::new(args.veth);
 
-    if args.veth {
+    let _bpf_attachment = if args.veth {
         TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
-            .ifindex(ifindex)
+            .ifindex(interface_index as _)
             .hook(TC_INGRESS)
             .create()
             .context("unable to create qdisc")?
             .attach()
             .context("unable to attach BPF program")?;
+        None
     } else {
-        unsafe {
-            if bpf_program__attach_netkit(
-                skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
-                ifindex,
-                ptr::null(),
+        Some(unsafe {
+            libbpf_rs::Link::from_ptr(
+                NonNull::new(bpf_program__attach_netkit(
+                    skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
+                    interface_index as _,
+                    null(),
+                ))
+                .ok_or_else(|| anyhow::format_err!("unable to attach BPF program"))?,
             )
-            .is_null()
-            {
-                anyhow::bail!("unable to attach BPF program");
-            }
-        }
-    }
+        })
+    };
 
-    let mut request = rt_link::Request::new()
-        .set_change()
-        .op_setlink_do(&rt_link::Ifinfomsg {
-            ifi_flags: rt_link::IfinfoFlags::Up as _,
-            ifi_change: rt_link::IfinfoFlags::Up as _,
-            ifi_index: ifindex,
-            ..Default::default()
-        });
-    request
-        .encode()
-        .nested_af_spec()
-        .nested_inet6()
-        .push_addr_gen_mode(IN6_ADDR_GEN_MODE_NONE as _);
-    NetlinkSocket::new()
-        .request(&request)
-        .context("unable to send activate internal interface request")?
-        .recv_ack()
-        .context("unable to activate internal interface")?;
-
-    move_into_link_name_space(system_netns.as_fd(), Some(LinkNameSpaceType::Network))
-        .context("unable to switch to system network namespace")?;
-
-    let mut request = rt_link::Request::new()
-        .set_change()
-        .op_setlink_do(&rt_link::Ifinfomsg::new());
-    request
-        .encode()
-        .push_ifname_bytes(args.interface.as_bytes())
-        .nested_af_spec()
-        .nested_inet6()
-        .push_addr_gen_mode(IN6_ADDR_GEN_MODE_NONE as _);
-    NetlinkSocket::new()
-        .request(&request)
-        .context("unable to send configure interface request")?
-        .recv_ack()
-        .context("unable to configure interface")?;
+    handle
+        .link()
+        .change(
+            LinkMessageBuilder::<LinkUnspec>::new()
+                .name(&args.interface)
+                .up()
+                .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
+                    vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
+                )]))
+                .build(),
+        )
+        .execute()
+        .await
+        .context("unable to configure internal interface")?;
 
     if args.foreground {
-        let _ = sd_notify::notify(&[NotifyState::Ready]);
-    }
+        let nkxlat_netns =
+            File::open("/proc/self/ns/net").context("unable to open internal network namespace")?;
 
-    move_into_link_name_space(nkxlat_netns.as_fd(), Some(LinkNameSpaceType::Network))
-        .context("unable to switch to internal network namespace")?;
+        move_into_link_name_space(system_netns.as_fd(), Some(LinkNameSpaceType::Network))
+            .context("unable to switch to system network namespace")?;
 
-    drop(system_netns);
-    drop(nkxlat_netns);
+        sd_notify::notify(&[NotifyState::Ready]).context("unable to notify service manager")?;
 
-    if !args.foreground {
+        move_into_link_name_space(nkxlat_netns.as_fd(), Some(LinkNameSpaceType::Network))
+            .context("unable to switch to internal network namespace")?;
+    } else {
         Daemonize::new().start().context("unable to daemonize")?;
     }
 
+    drop((system_netns, system_handle, handle, skel));
+
     loop {
-        let (recv, buf) = multicast_sock
+        if let (
+            NetlinkMessage {
+                payload:
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(LinkMessage {
+                        header: LinkHeader { index, .. },
+                        ..
+                    })),
+                ..
+            },
+            _,
+        ) = multicast_receiver
             .recv()
-            .context("unable to read from netlink multicast socket")?;
-        if recv.message_type == RTM_DELLINK as _ {
-            let (header, _attrs) = rt_link::OpGetlinkDo::decode_reply(buf);
-            if header.ifi_index == ifindex {
-                break;
-            }
+            .await
+            .context("unable to read multicast message")?
+            && index == interface_index
+        {
+            break;
         }
     }
 
