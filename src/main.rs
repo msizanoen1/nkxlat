@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, write},
     io::ErrorKind,
     mem::MaybeUninit,
     net::{Ipv4Addr, Ipv6Addr},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, builder::TypedValueParser, value_parser};
 use daemonize::Daemonize;
 use futures_util::StreamExt;
 use libbpf_rs::{
@@ -17,8 +17,10 @@ use libbpf_rs::{
     libbpf_sys::bpf_program__attach_netkit,
     skel::{OpenSkel, SkelBuilder},
 };
+use rand::RngExt;
 use rtnetlink::{
-    LinkMessageBuilder, LinkUnspec, MulticastGroup, new_connection, new_multicast_connection,
+    LinkMessageBuilder, LinkUnspec, MulticastGroup, RouteMessageBuilder, new_connection,
+    new_multicast_connection,
     packet_core::{NetlinkMessage, NetlinkPayload},
     packet_route::{
         RouteNetlinkMessage,
@@ -93,10 +95,104 @@ struct Args {
     /// Use veth even if netkit is supported by the kernel.
     #[arg(long, short)]
     veth: bool,
+    /// Lowest IPv6 MTU as defined by RFC 7915 section 4.1.
+    #[arg(long, short, default_value = "1280", value_parser = value_parser!(u32).range(1280..=65535).map(|mtu| mtu - 28))]
+    mtu: u32,
 }
 
 mod nkxlat {
     include!(concat!(env!("OUT_DIR"), "/nkxlat.skel.rs"));
+}
+
+async fn create_interface_pair<T: AsRawFd>(
+    ifname: &str,
+    handle: &rtnetlink::Handle,
+    netns: &T,
+    veth: bool,
+    mtu: u32,
+) -> Result<(), rtnetlink::Error> {
+    let message = if veth {
+        LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
+            .name(ifname)
+            .arp(false)
+            .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+            .mtu(65535)
+            .set_info_data(InfoData::Veth(InfoVeth::Peer(
+                LinkMessageBuilder::<LinkUnspec>::new()
+                    .setns_by_fd(netns.as_raw_fd())
+                    .name(ifname)
+                    .arp(false)
+                    .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+                    .mtu(mtu)
+                    .build(),
+            )))
+            .build()
+    } else {
+        LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
+            .name(ifname)
+            .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
+                LinkMessageBuilder::<LinkUnspec>::new()
+                    .setns_by_fd(netns.as_raw_fd())
+                    .name(ifname)
+                    .mtu(mtu)
+                    .build(),
+            )]))
+            .build()
+    };
+
+    handle.link().add(message).execute().await?;
+
+    Ok(())
+}
+
+async fn configure_interface(
+    ifname: &str,
+    handle: &rtnetlink::Handle,
+    up: bool,
+    set_addr_gen_mode: bool,
+) -> Result<(), rtnetlink::Error> {
+    if set_addr_gen_mode {
+        handle
+            .link()
+            .change(
+                LinkMessageBuilder::<LinkUnspec>::new()
+                    .name(ifname)
+                    .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
+                        vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
+                    )]))
+                    .build(),
+            )
+            .execute()
+            .await?;
+    }
+
+    if up {
+        handle
+            .link()
+            .change(
+                LinkMessageBuilder::<LinkUnspec>::new()
+                    .name(ifname)
+                    .up()
+                    .build(),
+            )
+            .execute()
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn name_to_index(ifname: &str, handle: &rtnetlink::Handle) -> Result<u32, rtnetlink::Error> {
+    Ok(handle
+        .link()
+        .get()
+        .match_name(ifname)
+        .execute()
+        .next()
+        .await
+        .ok_or(rtnetlink::Error::RequestFailed)??
+        .header
+        .index)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -107,6 +203,24 @@ async fn main() -> anyhow::Result<()> {
         File::open("/proc/self/ns/net").context("unable to open system network namespace")?;
 
     let (connection, system_handle, _) =
+        new_connection().context("unable to connect to system namespace rtnetlink")?;
+    tokio::spawn(connection);
+
+    unsafe {
+        unshare_unsafe(UnshareFlags::NEWNET)
+            .context("unable to create splitter network namespace")?;
+    }
+
+    write("/proc/sys/net/ipv4/ip_forward", "1").context("unable to configure splitter")?;
+    write("/proc/sys/net/ipv4/conf/all/send_redirects", "0")
+        .context("unable to configure splitter")?;
+    write("/proc/sys/net/ipv4/conf/default/send_redirects", "0")
+        .context("unable to configure splitter")?;
+
+    let splitter_netns =
+        File::open("/proc/self/ns/net").context("unable to open splitter network namespace")?;
+
+    let (connection, splitter_handle, _) =
         new_connection().context("unable to connect to system namespace rtnetlink")?;
     tokio::spawn(connection);
 
@@ -123,83 +237,59 @@ async fn main() -> anyhow::Result<()> {
         .context("unable to connect to internal namespace multicast rtnetlink")?;
     tokio::spawn(connection);
 
-    if !args.veth {
-        match handle
-            .link()
-            .add(
-                LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
-                    .name(&args.interface)
-                    .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
-                        LinkMessageBuilder::<LinkUnspec>::new()
-                            .name(&args.interface)
-                            .setns_by_fd(system_netns.as_raw_fd())
-                            .build(),
-                    )]))
-                    .build(),
-            )
-            .execute()
-            .await
+    match create_interface_pair(&args.interface, &handle, &system_netns, args.veth, 1500).await {
+        Err(rtnetlink::Error::NetlinkError(e))
+            if !args.veth && e.to_io().kind() == ErrorKind::Unsupported =>
         {
-            Err(rtnetlink::Error::NetlinkError(e))
-                if e.to_io().kind() == ErrorKind::Unsupported =>
-            {
-                eprintln!("netkit unavailable, falling back to veth");
-                args.veth = true;
-            }
-            Err(e) => return Err(e).context("unable to create interface"),
-            _ => {}
+            eprintln!("netkit unavailable, falling back to veth");
+            args.veth = true;
+            create_interface_pair(&args.interface, &handle, &system_netns, args.veth, 1500)
+                .await
+                .context("unable to create interface pair")?;
         }
+        r => r.context("unable to create interface pair")?,
     }
 
-    if args.veth {
-        handle
-            .link()
-            .add(
-                LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
-                    .name(&args.interface)
-                    .arp(false)
-                    .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
-                    .mtu(65535)
-                    .set_info_data(InfoData::Veth(InfoVeth::Peer(
-                        LinkMessageBuilder::<LinkUnspec>::new()
-                            .setns_by_fd(system_netns.as_raw_fd())
-                            .name(&args.interface)
-                            .arp(false)
-                            .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
-                            .build(),
-                    )))
-                    .build(),
-            )
-            .execute()
-            .await
-            .context("unable to create interface")?;
-    }
+    let interface_index = name_to_index(&args.interface, &handle)
+        .await
+        .context("unable to get internal interface index")?;
 
-    system_handle
-        .link()
-        .change(
-            LinkMessageBuilder::<LinkUnspec>::new()
-                .name(&args.interface)
-                .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
-                    vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
-                )]))
+    let splitter_ifname = format!("splif{}", rand::rng().random::<u32>());
+    create_interface_pair(
+        &splitter_ifname,
+        &handle,
+        &splitter_netns,
+        args.veth,
+        args.mtu,
+    )
+    .await
+    .context("unable to create splitter interface pair")?;
+
+    configure_interface(&splitter_ifname, &handle, true, true)
+        .await
+        .context("unable to activate outer splitter interface")?;
+    configure_interface(&splitter_ifname, &splitter_handle, true, false)
+        .await
+        .context("unable to activate inner splitter interface")?;
+
+    let splitter_ifindex_inner = name_to_index(&splitter_ifname, &splitter_handle)
+        .await
+        .context("unable to get outer splitter index")?;
+    let splitter_ifindex_outer = name_to_index(&splitter_ifname, &handle)
+        .await
+        .context("unable to get inner splitter index")?;
+
+    splitter_handle
+        .route()
+        .add(
+            RouteMessageBuilder::<Ipv4Addr>::new()
+                .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+                .output_interface(splitter_ifindex_inner)
                 .build(),
         )
         .execute()
         .await
-        .context("unable to configure system interface")?;
-
-    let interface_index = handle
-        .link()
-        .get()
-        .match_name(&args.interface)
-        .execute()
-        .next()
-        .await
-        .ok_or_else(|| anyhow::format_err!("interface not found"))?
-        .context("unable to get interface")?
-        .header
-        .index;
+        .context("unable to configure splitter route")?;
 
     let mut open_skel = MaybeUninit::uninit();
     let mut skel = NkxlatSkelBuilder::default()
@@ -213,6 +303,9 @@ async fn main() -> anyhow::Result<()> {
     bss_data.config.pref64_len = args.prefix.prefix_length;
     bss_data.config.untranslatable_v4.s_addr = args.untranslatable_v4.to_bits().to_be();
     bss_data.config.is_veth = MaybeUninit::new(args.veth);
+    bss_data.config.ifindex = interface_index;
+    bss_data.config.splitter_ifindex = splitter_ifindex_outer;
+    bss_data.config.splitter_mtu = args.mtu;
 
     let _bpf_attachment = if args.veth {
         TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
@@ -222,34 +315,47 @@ async fn main() -> anyhow::Result<()> {
             .context("unable to create qdisc")?
             .attach()
             .context("unable to attach BPF program")?;
+        TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
+            .ifindex(splitter_ifindex_outer as _)
+            .hook(TC_INGRESS)
+            .create()
+            .context("unable to create qdisc")?
+            .attach()
+            .context("unable to attach BPF program to splitter")?;
         None
     } else {
-        Some(unsafe {
-            libbpf_rs::Link::from_ptr(
-                NonNull::new(bpf_program__attach_netkit(
-                    skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
-                    interface_index as _,
-                    null(),
-                ))
-                .ok_or_else(|| anyhow::format_err!("unable to attach BPF program"))?,
-            )
-        })
+        Some((
+            unsafe {
+                libbpf_rs::Link::from_ptr(
+                    NonNull::new(bpf_program__attach_netkit(
+                        skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
+                        interface_index as _,
+                        null(),
+                    ))
+                    .ok_or_else(|| anyhow::format_err!("unable to attach BPF program"))?,
+                )
+            },
+            unsafe {
+                libbpf_rs::Link::from_ptr(
+                    NonNull::new(bpf_program__attach_netkit(
+                        skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
+                        splitter_ifindex_outer as _,
+                        null(),
+                    ))
+                    .ok_or_else(|| {
+                        anyhow::format_err!("unable to attach BPF program to splitter")
+                    })?,
+                )
+            },
+        ))
     };
 
-    handle
-        .link()
-        .change(
-            LinkMessageBuilder::<LinkUnspec>::new()
-                .name(&args.interface)
-                .up()
-                .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
-                    vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
-                )]))
-                .build(),
-        )
-        .execute()
+    configure_interface(&args.interface, &system_handle, false, true)
         .await
-        .context("unable to configure internal interface")?;
+        .context("unable to configure system interface")?;
+    configure_interface(&args.interface, &handle, true, true)
+        .await
+        .context("unable to activate internal interface")?;
 
     if args.foreground {
         let nkxlat_netns =
@@ -266,7 +372,7 @@ async fn main() -> anyhow::Result<()> {
         Daemonize::new().start().context("unable to daemonize")?;
     }
 
-    drop((system_netns, system_handle, handle, skel));
+    drop((system_netns, system_handle, splitter_handle, handle, skel));
 
     loop {
         if let (
