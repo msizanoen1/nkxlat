@@ -17,7 +17,6 @@ use libbpf_rs::{
     libbpf_sys::bpf_program__attach_netkit,
     skel::{OpenSkel, SkelBuilder},
 };
-use rand::RngExt;
 use rtnetlink::{
     LinkMessageBuilder, LinkUnspec, MulticastGroup, RouteMessageBuilder, new_connection,
     new_multicast_connection,
@@ -34,6 +33,9 @@ use rustix::thread::{LinkNameSpaceType, UnshareFlags, move_into_link_name_space,
 use sd_notify::NotifyState;
 
 use crate::nkxlat::NkxlatSkelBuilder;
+
+const IFNAME_SYSTEM_INTERNAL: &str = "nkxlat-system";
+const IFNAME_SPLITTER: &str = "nkxlat-splitter";
 
 #[derive(Clone, Copy, Debug)]
 struct Pref64 {
@@ -106,6 +108,7 @@ mod nkxlat {
 
 async fn create_interface_pair<T: AsRawFd>(
     ifname: &str,
+    ifname_internal: &str,
     handle: &rtnetlink::Handle,
     netns: &T,
     veth: bool,
@@ -113,7 +116,7 @@ async fn create_interface_pair<T: AsRawFd>(
 ) -> Result<(), rtnetlink::Error> {
     let message = if veth {
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
-            .name(ifname)
+            .name(ifname_internal)
             .arp(false)
             .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
             .mtu(65535)
@@ -129,7 +132,7 @@ async fn create_interface_pair<T: AsRawFd>(
             .build()
     } else {
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
-            .name(ifname)
+            .name(ifname_internal)
             .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
@@ -221,7 +224,7 @@ async fn main() -> anyhow::Result<()> {
         File::open("/proc/self/ns/net").context("unable to open splitter network namespace")?;
 
     let (connection, splitter_handle, _) =
-        new_connection().context("unable to connect to system namespace rtnetlink")?;
+        new_connection().context("unable to connect to splitter namespace rtnetlink")?;
     tokio::spawn(connection);
 
     unsafe {
@@ -237,26 +240,41 @@ async fn main() -> anyhow::Result<()> {
         .context("unable to connect to internal namespace multicast rtnetlink")?;
     tokio::spawn(connection);
 
-    match create_interface_pair(&args.interface, &handle, &system_netns, args.veth, 1500).await {
+    match create_interface_pair(
+        &args.interface,
+        IFNAME_SYSTEM_INTERNAL,
+        &handle,
+        &system_netns,
+        args.veth,
+        1500,
+    )
+    .await
+    {
         Err(rtnetlink::Error::NetlinkError(e))
             if !args.veth && e.to_io().kind() == ErrorKind::Unsupported =>
         {
-            eprintln!("netkit unavailable, falling back to veth");
             args.veth = true;
-            create_interface_pair(&args.interface, &handle, &system_netns, args.veth, 1500)
-                .await
-                .context("unable to create interface pair")?;
+            create_interface_pair(
+                &args.interface,
+                IFNAME_SYSTEM_INTERNAL,
+                &handle,
+                &system_netns,
+                args.veth,
+                1500,
+            )
+            .await
+            .context("unable to create interface pair")?;
         }
         r => r.context("unable to create interface pair")?,
     }
 
-    let interface_index = name_to_index(&args.interface, &handle)
+    let system_ifindex = name_to_index(IFNAME_SYSTEM_INTERNAL, &handle)
         .await
         .context("unable to get internal interface index")?;
 
-    let splitter_ifname = format!("splif{}", rand::rng().random::<u32>());
     create_interface_pair(
-        &splitter_ifname,
+        IFNAME_SPLITTER,
+        IFNAME_SPLITTER,
         &handle,
         &splitter_netns,
         args.veth,
@@ -265,17 +283,17 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("unable to create splitter interface pair")?;
 
-    configure_interface(&splitter_ifname, &handle, true, true)
+    configure_interface(IFNAME_SPLITTER, &handle, true, true)
         .await
         .context("unable to activate outer splitter interface")?;
-    configure_interface(&splitter_ifname, &splitter_handle, true, false)
+    configure_interface(IFNAME_SPLITTER, &splitter_handle, true, false)
         .await
         .context("unable to activate inner splitter interface")?;
 
-    let splitter_ifindex_inner = name_to_index(&splitter_ifname, &splitter_handle)
+    let splitter_ifindex_inner = name_to_index(IFNAME_SPLITTER, &splitter_handle)
         .await
         .context("unable to get outer splitter index")?;
-    let splitter_ifindex_outer = name_to_index(&splitter_ifname, &handle)
+    let splitter_ifindex_outer = name_to_index(IFNAME_SPLITTER, &handle)
         .await
         .context("unable to get inner splitter index")?;
 
@@ -302,14 +320,14 @@ async fn main() -> anyhow::Result<()> {
     bss_data.config.pref64.in6_u.u6_addr8 = args.prefix.address.octets();
     bss_data.config.pref64_len = args.prefix.prefix_length;
     bss_data.config.untranslatable_v4.s_addr = args.untranslatable_v4.to_bits().to_be();
-    bss_data.config.is_veth = MaybeUninit::new(args.veth);
-    bss_data.config.ifindex = interface_index;
+    bss_data.config.use_redirect_peer = MaybeUninit::new(args.veth);
+    bss_data.config.system_ifindex = system_ifindex;
     bss_data.config.splitter_ifindex = splitter_ifindex_outer;
     bss_data.config.splitter_mtu = args.mtu;
 
     let _bpf_attachment = if args.veth {
         TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
-            .ifindex(interface_index as _)
+            .ifindex(system_ifindex as _)
             .hook(TC_INGRESS)
             .create()
             .context("unable to create qdisc")?
@@ -329,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
                 libbpf_rs::Link::from_ptr(
                     NonNull::new(bpf_program__attach_netkit(
                         skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
-                        interface_index as _,
+                        system_ifindex as _,
                         null(),
                     ))
                     .ok_or_else(|| anyhow::format_err!("unable to attach BPF program"))?,
@@ -353,7 +371,7 @@ async fn main() -> anyhow::Result<()> {
     configure_interface(&args.interface, &system_handle, false, true)
         .await
         .context("unable to configure system interface")?;
-    configure_interface(&args.interface, &handle, true, true)
+    configure_interface(IFNAME_SYSTEM_INTERNAL, &handle, true, true)
         .await
         .context("unable to activate internal interface")?;
 
@@ -389,7 +407,7 @@ async fn main() -> anyhow::Result<()> {
             .recv()
             .await
             .context("unable to read multicast message")?
-            && index == interface_index
+            && index == system_ifindex
         {
             break;
         }
