@@ -69,7 +69,7 @@ impl FromStr for Pref64 {
     }
 }
 
-/// A Netkit-based stateless NAT64 implementation.
+/// An eBPF-based stateless NAT64 implementation.
 #[derive(clap::Parser)]
 struct Args {
     /// Name of interface to create.

@@ -1,43 +1,39 @@
-```
-A Netkit-based stateless NAT64 implementation
+An eBPF-based stateless NAT64 implementation
 
-Usage: nkxlat [OPTIONS] <INTERFACE> <PREFIX>
+## Usage
+nkxlat [OPTIONS] \<INTERFACE\> \<PREFIX\>
 
-Arguments:
-  <INTERFACE>
-          Name of interface to create.
-          
-          IPv6 packets sent to this interface will be translated to IPv4 before returning through the same interface and vice versa.
+## Arguments
+### \<INTERFACE\>
+Name of interface to create.
 
-  <PREFIX>
-          NAT64 prefix to use for translation.
-          
-          Packet source and destination addresses will be translated according to RFC 6052 section 2.3 with the chosen prefix.
-          
-          Prefix lengths of 96, 64, 56, 48, 40 and 32 are supported.
+IPv6 packets sent to this interface will be translated to IPv4 before returning through the same interface and vice versa.
 
-Options:
-  -u, --untranslatable-v4 <UNTRANSLATABLE_V4>
-          IPv4 address to use for translating "untranslatable" ICMPv6 error packets as defined by draft-ietf-v6ops-icmpext-xlat-v6only-source.
-          
-          Certain ICMPv6 error packets with a source address outside the NAT64 prefix will have its source address remapped to this value.
-          
-          [default: 192.0.0.8]
+### \<PREFIX\>
+NAT64 prefix to use for translation.
 
-  -f, --foreground
-          Don't daemonize
+Packet source and destination addresses will be translated according to RFC 6052 section 2.3 with the chosen prefix.
 
-  -v, --veth
-          Use veth even if netkit is supported by the kernel
+Prefix lengths of 96, 64, 56, 48, 40 and 32 are supported.
 
-  -m, --mtu <MTU>
-          Lowest IPv6 MTU as defined by RFC 7915 section 4.1
-          
-          [default: 1280]
+## Options
+### -u, --untranslatable-v4 \<UNTRANSLATABLE_V4\>
+IPv4 address to use for translating "untranslatable" ICMPv6 error packets as defined by draft-ietf-v6ops-icmpext-xlat-v6only-source.
 
-  -h, --help
-          Print help (see a summary with '-h')
-```
+Certain ICMPv6 error packets with a source address outside the NAT64 prefix will have its source address remapped to this value.
+
+[default: 192.0.0.8]
+
+### -f, --foreground
+Don't daemonize
+
+### -v, --veth
+Use veth even if netkit is supported by the kernel
+
+### -m, --mtu \<MTU\>
+Lowest IPv6 MTU as defined by RFC 7915 section 4.1
+
+[default: 1280]
 
 # Stateful NAT64 example
 
