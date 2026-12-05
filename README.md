@@ -30,6 +30,11 @@ Options:
   -v, --veth
           Use veth even if netkit is supported by the kernel
 
+  -m, --mtu <MTU>
+          Lowest IPv6 MTU as defined by RFC 7915 section 4.1
+          
+          [default: 1280]
+
   -h, --help
           Print help (see a summary with '-h')
 ```
