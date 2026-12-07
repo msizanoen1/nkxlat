@@ -69,34 +69,27 @@ impl FromStr for Pref64 {
     }
 }
 
-/// An eBPF-based stateless NAT64 implementation.
+/// An eBPF-based RFC 7915 (Stateless IP/ICMP Translation) implementation.
+///
+/// This utility creates a virtual network device that translates all packets
+/// sent to it according to RFC 7915 before returning the translated packet
+/// through the same device.
 #[derive(clap::Parser)]
 struct Args {
-    /// Name of interface to create.
-    ///
-    /// IPv6 packets sent to this interface will be translated to IPv4 before
-    /// returning through the same interface and vice versa.
-    interface: String,
-    /// NAT64 prefix to use for translation.
-    ///
-    /// Packet source and destination addresses will be translated according to
-    /// RFC 6052 section 2.3 with the chosen prefix.
-    ///
-    /// Prefix lengths of 96, 64, 56, 48, 40 and 32 are supported.
+    /// Name of virtual network device to create.
+    name: String,
+    /// IPv4-embedded IPv6 address prefix as defined by RFC 6052 section 2.
     prefix: Pref64,
-    /// IPv4 address to use for translating "untranslatable" ICMPv6 error
-    /// packets as defined by draft-ietf-v6ops-icmpext-xlat-v6only-source.
-    ///
-    /// Certain ICMPv6 error packets with a source address outside the NAT64
-    /// prefix will have its source address remapped to this value.
-    #[arg(long, short, default_value = "192.0.0.8")]
-    untranslatable_v4: Ipv4Addr,
     /// Don't daemonize.
     #[arg(long, short)]
     foreground: bool,
     /// Use veth even if netkit is supported by the kernel.
     #[arg(long, short)]
     veth: bool,
+    /// IPv4 source address to map non-IPv4-translatable source addresses to
+    /// when translating ICMPv6 error messages.
+    #[arg(long, short, default_value = "192.0.0.8")]
+    untranslatable_v4: Ipv4Addr,
     /// Lowest IPv6 MTU as defined by RFC 7915 section 4.1.
     #[arg(long, short, default_value = "1280", value_parser = value_parser!(u32).range(1280..=65535).map(|mtu| mtu - 28))]
     mtu: u32,
@@ -249,7 +242,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(connection);
 
     match create_interface_pair(
-        &args.interface,
+        &args.name,
         IFNAME_SYSTEM_INTERNAL,
         &handle,
         &system_netns,
@@ -263,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
         {
             args.veth = true;
             create_interface_pair(
-                &args.interface,
+                &args.name,
                 IFNAME_SYSTEM_INTERNAL,
                 &handle,
                 &system_netns,
@@ -369,7 +362,7 @@ async fn main() -> anyhow::Result<()> {
         ))
     };
 
-    configure_interface(&args.interface, &system_handle, false, true)
+    configure_interface(&args.name, &system_handle, false, true)
         .await
         .context("unable to configure system interface")?;
     configure_interface(IFNAME_SYSTEM_INTERNAL, &handle, true, true)

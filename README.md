@@ -1,34 +1,28 @@
-An eBPF-based stateless NAT64 implementation
+An eBPF-based RFC 7915 (Stateless IP/ICMP Translation) implementation.
+
+This utility creates a virtual network device that translates all packets sent to it according to RFC 7915 before returning the translated packet through the same device.
 
 ## Usage
-nkxlat [OPTIONS] \<INTERFACE\> \<PREFIX\>
+nkxlat [OPTIONS] \<NAME\> \<PREFIX\>
 
 ## Arguments
-### \<INTERFACE\>
-Name of interface to create.
-
-IPv6 packets sent to this interface will be translated to IPv4 before returning through the same interface and vice versa.
+### \<NAME\>
+Name of virtual network device to create
 
 ### \<PREFIX\>
-NAT64 prefix to use for translation.
-
-Packet source and destination addresses will be translated according to RFC 6052 section 2.3 with the chosen prefix.
-
-Prefix lengths of 96, 64, 56, 48, 40 and 32 are supported.
+IPv4-embedded IPv6 address prefix as defined by RFC 6052 section 2
 
 ## Options
-### -u, --untranslatable-v4 \<UNTRANSLATABLE_V4\>
-IPv4 address to use for translating "untranslatable" ICMPv6 error packets as defined by draft-ietf-v6ops-icmpext-xlat-v6only-source.
-
-Certain ICMPv6 error packets with a source address outside the NAT64 prefix will have its source address remapped to this value.
-
-[default: 192.0.0.8]
-
 ### -f, --foreground
 Don't daemonize
 
 ### -v, --veth
 Use veth even if netkit is supported by the kernel
+
+### -u, --untranslatable-v4 \<UNTRANSLATABLE_V4\>
+IPv4 source address to map non-IPv4-translatable source addresses to when translating ICMPv6 error messages
+
+[default: 192.0.0.8]
 
 ### -m, --mtu \<MTU\>
 Lowest IPv6 MTU as defined by RFC 7915 section 4.1
