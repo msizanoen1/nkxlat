@@ -224,9 +224,9 @@ async fn main() -> anyhow::Result<()> {
     write("/proc/sys/net/ipv4/ip_forward", "1")
         .context("unable to set splitter sysctl net.ipv4.ip_forward=1")?;
     write("/proc/sys/net/ipv4/conf/all/send_redirects", "0")
-        .context("unable to set splitter sysctl ipv4.conf.all.send_redirects=0")?;
+        .context("unable to set splitter sysctl net.ipv4.conf.all.send_redirects=0")?;
     write("/proc/sys/net/ipv4/conf/default/send_redirects", "0")
-        .context("unable to set splitter sysctl ipv4.conf.default.send_redirects=0")?;
+        .context("unable to set splitter sysctl net.ipv4.conf.default.send_redirects=0")?;
 
     let splitter_netns =
         File::open("/proc/self/ns/net").context("unable to open splitter network namespace")?;
