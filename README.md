@@ -43,7 +43,7 @@ ip route add 192.168.64.0/24 dev nkxlat0
 ip route replace unreachable 64:ff9b::192.168.64.0/120 dev nkxlat0
 
 nft -f - <<EOF
-destroy table inet nkxlat
+destroy table inet nkxlat0
 
 table inet nkxlat0 {
     chain srcnat {
