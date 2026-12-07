@@ -202,6 +202,13 @@ async fn name_to_index(ifname: &str, handle: &rtnetlink::Handle) -> Result<u32, 
 async fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
+    let mut open_skel = MaybeUninit::uninit();
+    let mut skel = NkxlatSkelBuilder::default()
+        .open(&mut open_skel)
+        .context("unable to open BPF object")?
+        .load()
+        .context("unable to load BPF object")?;
+
     let system_netns =
         File::open("/proc/self/ns/net").context("unable to open system network namespace")?;
 
@@ -214,11 +221,12 @@ async fn main() -> anyhow::Result<()> {
             .context("unable to create splitter network namespace")?;
     }
 
-    write("/proc/sys/net/ipv4/ip_forward", "1").context("unable to configure splitter")?;
+    write("/proc/sys/net/ipv4/ip_forward", "1")
+        .context("unable to set splitter sysctl net.ipv4.ip_forward=1")?;
     write("/proc/sys/net/ipv4/conf/all/send_redirects", "0")
-        .context("unable to configure splitter")?;
+        .context("unable to set splitter sysctl ipv4.conf.all.send_redirects=0")?;
     write("/proc/sys/net/ipv4/conf/default/send_redirects", "0")
-        .context("unable to configure splitter")?;
+        .context("unable to set splitter sysctl ipv4.conf.default.send_redirects=0")?;
 
     let splitter_netns =
         File::open("/proc/self/ns/net").context("unable to open splitter network namespace")?;
@@ -290,12 +298,12 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("unable to activate inner splitter interface")?;
 
-    let splitter_ifindex_inner = name_to_index(IFNAME_SPLITTER, &splitter_handle)
-        .await
-        .context("unable to get outer splitter index")?;
     let splitter_ifindex_outer = name_to_index(IFNAME_SPLITTER, &handle)
         .await
-        .context("unable to get inner splitter index")?;
+        .context("unable to get outer splitter interface index")?;
+    let splitter_ifindex_inner = name_to_index(IFNAME_SPLITTER, &splitter_handle)
+        .await
+        .context("unable to get inner splitter interface index")?;
 
     splitter_handle
         .route()
@@ -308,13 +316,6 @@ async fn main() -> anyhow::Result<()> {
         .execute()
         .await
         .context("unable to configure splitter route")?;
-
-    let mut open_skel = MaybeUninit::uninit();
-    let mut skel = NkxlatSkelBuilder::default()
-        .open(&mut open_skel)
-        .context("unable to open BPF object")?
-        .load()
-        .context("unable to load BPF object")?;
 
     let bss_data = skel.maps.bss_data.as_mut().unwrap();
     bss_data.config.pref64.in6_u.u6_addr8 = args.prefix.address.octets();
