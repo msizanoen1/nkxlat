@@ -17,6 +17,7 @@ use libbpf_rs::{
     libbpf_sys::bpf_program__attach_netkit,
     skel::{OpenSkel, SkelBuilder},
 };
+use rand::random;
 use rtnetlink::{
     LinkMessageBuilder, LinkUnspec, MulticastGroup, RouteMessageBuilder, new_connection,
     new_multicast_connection,
@@ -108,14 +109,21 @@ async fn create_interface_pair<T: AsRawFd>(
     mtu: u32,
 ) -> Result<(u32, u32), rtnetlink::Error> {
     let message = if veth {
+        let mut addr: [u8; 6] = random();
+        addr[0] &= 0xfe;
+        addr[0] |= 0x02;
+
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
             .name(ifname)
+            .arp(false)
+            .address(addr.to_vec())
             .mtu(65535)
             .set_info_data(InfoData::Veth(InfoVeth::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
                     .name(ifname_peer)
                     .arp(false)
+                    .address(addr.to_vec())
                     .mtu(mtu)
                     .build(),
             )))
