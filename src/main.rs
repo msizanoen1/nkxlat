@@ -17,6 +17,7 @@ use libbpf_rs::{
     libbpf_sys::bpf_program__attach_netkit,
     skel::{OpenSkel, SkelBuilder},
 };
+use rand::random;
 use rtnetlink::{
     LinkMessageBuilder, LinkUnspec, MulticastGroup, RouteMessageBuilder, new_connection,
     new_multicast_connection,
@@ -84,14 +85,14 @@ struct Args {
     #[arg(long, short)]
     foreground: bool,
     /// Use veth even if netkit is supported by the kernel.
-    #[arg(long, short)]
+    #[arg(long, hide = true)]
     veth: bool,
     /// IPv4 source address to map non-IPv4-translatable source addresses to
     /// when translating ICMPv6 error messages.
-    #[arg(long, short, default_value = "192.0.0.8")]
+    #[arg(long, short, default_value_t = Ipv4Addr::new(192, 0, 0, 8))]
     untranslatable_v4: Ipv4Addr,
     /// Lowest IPv6 MTU as defined by RFC 7915 section 4.1.
-    #[arg(long, short, default_value = "1280", value_parser = value_parser!(u32).range(1280..=65535).map(|mtu| mtu - 28))]
+    #[arg(long, short, default_value_t = 1280, value_parser = value_parser!(u32).range(1280..=65535).map(|mtu| mtu - 28))]
     mtu: u32,
 }
 
@@ -108,17 +109,21 @@ async fn create_interface_pair<T: AsRawFd>(
     mtu: u32,
 ) -> Result<(), rtnetlink::Error> {
     let message = if veth {
+        let mut addr: [u8; 6] = random();
+        addr[0] &= 0xfe;
+        addr[0] |= 0x02;
+
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
             .name(ifname_internal)
             .arp(false)
-            .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+            .address(addr.to_vec())
             .mtu(65535)
             .set_info_data(InfoData::Veth(InfoVeth::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
                     .name(ifname)
                     .arp(false)
-                    .address(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+                    .address(addr.to_vec())
                     .mtu(mtu)
                     .build(),
             )))

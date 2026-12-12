@@ -16,9 +16,6 @@ IPv4-embedded IPv6 address prefix as defined by RFC 6052 section 2
 ### -f, --foreground
 Don't daemonize
 
-### -v, --veth
-Use veth even if netkit is supported by the kernel
-
 ### -u, --untranslatable-v4 \<UNTRANSLATABLE_V4\>
 IPv4 source address to map non-IPv4-translatable source addresses to when translating ICMPv6 error messages
 
