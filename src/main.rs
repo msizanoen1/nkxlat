@@ -316,7 +316,7 @@ async fn main() -> anyhow::Result<()> {
     bss_data.config.splitter_ifindex = splitter_ifindex;
     bss_data.config.splitter_mtu = args.mtu;
 
-    let _bpf_attachment = if args.veth {
+    if args.veth {
         TcHookBuilder::new(skel.progs.nkxlat_peer.as_fd())
             .ifindex(system_ifindex as _)
             .hook(TC_INGRESS)
@@ -331,39 +331,34 @@ async fn main() -> anyhow::Result<()> {
             .context("unable to create qdisc")?
             .attach()
             .context("unable to attach TC eBPF program to splitter interface")?;
-        None
     } else {
-        Some((
-            unsafe {
-                libbpf_rs::Link::from_ptr(
-                    NonNull::new(bpf_program__attach_netkit(
-                        skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
-                        system_ifindex as _,
-                        null(),
-                    ))
-                    .ok_or_else(|| {
-                        anyhow::format_err!(
-                            "unable to attach netkit eBPF program to system interface"
-                        )
-                    })?,
-                )
-            },
-            unsafe {
-                libbpf_rs::Link::from_ptr(
-                    NonNull::new(bpf_program__attach_netkit(
-                        skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
-                        splitter_ifindex as _,
-                        null(),
-                    ))
-                    .ok_or_else(|| {
-                        anyhow::format_err!(
-                            "unable to attach netkit eBPF program to splitter interface"
-                        )
-                    })?,
-                )
-            },
-        ))
-    };
+        unsafe {
+            libbpf_rs::Link::from_ptr(
+                NonNull::new(bpf_program__attach_netkit(
+                    skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
+                    system_ifindex as _,
+                    null(),
+                ))
+                .ok_or_else(|| {
+                    anyhow::format_err!("unable to attach netkit eBPF program to system interface")
+                })?,
+            )
+            .disconnect();
+            libbpf_rs::Link::from_ptr(
+                NonNull::new(bpf_program__attach_netkit(
+                    skel.progs.nkxlat_peer.as_libbpf_object().as_ptr(),
+                    splitter_ifindex as _,
+                    null(),
+                ))
+                .ok_or_else(|| {
+                    anyhow::format_err!(
+                        "unable to attach netkit eBPF program to splitter interface"
+                    )
+                })?,
+            )
+            .disconnect();
+        }
+    }
 
     configure_interface(splitter_ifindex, &handle, true, true)
         .await
