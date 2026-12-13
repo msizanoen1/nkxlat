@@ -245,12 +245,9 @@ async fn main() -> anyhow::Result<()> {
             .context("unable to create internal network namespace")?;
     }
 
-    let (connection, handle, _) =
-        new_connection().context("unable to connect to internal namespace rtnetlink")?;
-    tokio::spawn(connection);
-
-    let (connection, _, mut multicast_receiver) = new_multicast_connection(&[MulticastGroup::Link])
-        .context("unable to connect to internal namespace multicast rtnetlink")?;
+    let (connection, handle, mut multicast_receiver) =
+        new_multicast_connection(&[MulticastGroup::Link])
+            .context("unable to connect to internal namespace rtnetlink")?;
     tokio::spawn(connection);
 
     let (system_ifindex, system_ifindex_peer) = match create_interface_pair(
