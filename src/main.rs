@@ -37,7 +37,7 @@ use crate::nkxlat::NkxlatSkelBuilder;
 const IFNAME_SYSTEM: &str = "nkxlat-system";
 const IFNAME_SPLITTER: &str = "nkxlat-splitter";
 
-static VETH_MAC_ADDR: [u8; 6] = [0xee, 0xee, 0xee, 0xee, 0xee, 0xee];
+static VETH_NOARP_HWADDR: [u8; 6] = [0xee; 6];
 
 #[derive(Clone, Copy, Debug)]
 struct Pref64 {
@@ -113,14 +113,14 @@ async fn create_interface_pair<T: AsRawFd>(
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
             .name(ifname)
             .arp(false)
-            .address(VETH_MAC_ADDR.to_vec())
+            .address(VETH_NOARP_HWADDR.to_vec())
             .mtu(65535)
             .set_info_data(InfoData::Veth(InfoVeth::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
                     .name(ifname_peer)
                     .arp(false)
-                    .address(VETH_MAC_ADDR.to_vec())
+                    .address(VETH_NOARP_HWADDR.to_vec())
                     .mtu(mtu)
                     .build(),
             )))
