@@ -110,12 +110,15 @@ async fn create_interface_pair<T: AsRawFd>(
     let message = if veth {
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
             .name(ifname)
+            .arp(false)
+            .address(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00])
             .mtu(65535)
             .set_info_data(InfoData::Veth(InfoVeth::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
                     .name(ifname_peer)
                     .arp(false)
+                    .address(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00])
                     .mtu(mtu)
                     .build(),
             )))
@@ -123,6 +126,7 @@ async fn create_interface_pair<T: AsRawFd>(
     } else {
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
             .name(ifname)
+            .mtu(65535)
             .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
                 LinkMessageBuilder::<LinkUnspec>::new()
                     .setns_by_fd(netns.as_raw_fd())
