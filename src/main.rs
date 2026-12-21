@@ -6,6 +6,7 @@ use std::{
     os::fd::{AsFd, AsRawFd},
     ptr::{NonNull, null},
     str::FromStr,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use anyhow::Context;
@@ -34,8 +35,7 @@ use sd_notify::NotifyState;
 
 use crate::nkxlat::NkxlatSkelBuilder;
 
-const IFNAME_SYSTEM: &str = "nkxlat-system";
-const IFNAME_SPLITTER: &str = "nkxlat-splitter";
+static IFINDEX_CURRENT: AtomicU32 = AtomicU32::new(i32::MAX as _);
 
 #[derive(Clone, Copy, Debug)]
 struct Pref64 {
@@ -100,72 +100,68 @@ mod nkxlat {
 }
 
 async fn create_interface_pair<T: AsRawFd>(
-    ifname: &str,
-    ifname_peer: &str,
     handle: &rtnetlink::Handle,
     netns: &T,
     veth: bool,
-    mtu: u32,
+    ifname_peer: Option<&str>,
+    mtu: Option<u32>,
 ) -> Result<(u32, u32), rtnetlink::Error> {
+    let ifindex = IFINDEX_CURRENT.fetch_sub(1, Ordering::Relaxed);
+
+    let mut peer_message = LinkMessageBuilder::<LinkUnspec>::new().setns_by_fd(netns.as_raw_fd());
+    if veth {
+        peer_message = peer_message
+            .arp(false)
+            .address(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    }
+    if let Some(ifname_peer) = ifname_peer {
+        peer_message = peer_message.name(ifname_peer);
+    }
+    if let Some(mtu) = mtu {
+        peer_message = peer_message.mtu(mtu);
+    }
+
     let message = if veth {
         LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Veth)
-            .name(ifname)
             .arp(false)
             .address(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00])
-            .mtu(65535)
-            .set_info_data(InfoData::Veth(InfoVeth::Peer(
-                LinkMessageBuilder::<LinkUnspec>::new()
-                    .setns_by_fd(netns.as_raw_fd())
-                    .name(ifname_peer)
-                    .arp(false)
-                    .address(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00])
-                    .mtu(mtu)
-                    .build(),
-            )))
-            .build()
+            .set_info_data(InfoData::Veth(InfoVeth::Peer(peer_message.build())))
     } else {
-        LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit)
-            .name(ifname)
-            .mtu(65535)
-            .set_info_data(InfoData::Netkit(vec![InfoNetkit::Peer(
-                LinkMessageBuilder::<LinkUnspec>::new()
-                    .setns_by_fd(netns.as_raw_fd())
-                    .name(ifname_peer)
-                    .mtu(mtu)
-                    .build(),
-            )]))
-            .build()
-    };
+        LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Netkit).set_info_data(
+            InfoData::Netkit(vec![InfoNetkit::Peer(peer_message.build())]),
+        )
+    }
+    .index(ifindex)
+    .mtu(u16::MAX as _)
+    .build();
 
     handle.link().add(message).execute().await?;
 
-    let response = handle
+    let ifindex_peer = handle
         .link()
         .get()
-        .match_name(ifname)
+        .match_index(ifindex)
         .execute()
         .next()
         .await
-        .ok_or(rtnetlink::Error::RequestFailed)??;
-
-    let ifindex_peer = response
+        .ok_or(rtnetlink::Error::RequestFailed)??
         .attributes
-        .iter()
+        .into_iter()
         .find_map(|attribute| {
             if let LinkAttribute::Link(link) = attribute {
-                Some(*link)
+                Some(link)
             } else {
                 None
             }
         })
         .ok_or(rtnetlink::Error::RequestFailed)?;
 
-    Ok((response.header.index, ifindex_peer))
+    Ok((ifindex, ifindex_peer))
 }
 
 async fn configure_interface(
-    ifindex: u32,
     handle: &rtnetlink::Handle,
+    ifindex: u32,
     up: bool,
     set_addr_gen_mode: bool,
 ) -> Result<(), rtnetlink::Error> {
@@ -250,12 +246,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(connection);
 
     let (system_ifindex, system_ifindex_peer) = match create_interface_pair(
-        IFNAME_SYSTEM,
-        &args.name,
         &handle,
         &system_netns,
         args.veth,
-        1500,
+        Some(&args.name),
+        None,
     )
     .await
     {
@@ -263,34 +258,21 @@ async fn main() -> anyhow::Result<()> {
             if !args.veth && e.to_io().kind() == ErrorKind::Unsupported =>
         {
             args.veth = true;
-            create_interface_pair(
-                IFNAME_SYSTEM,
-                &args.name,
-                &handle,
-                &system_netns,
-                args.veth,
-                1500,
-            )
-            .await
-            .context("unable to create interface pair")?
+            create_interface_pair(&handle, &system_netns, args.veth, Some(&args.name), None)
+                .await
+                .context("unable to create interface pair")?
         }
         r => r.context("unable to create interface pair")?,
     };
-    let (splitter_ifindex, splitter_ifindex_peer) = create_interface_pair(
-        IFNAME_SPLITTER,
-        IFNAME_SPLITTER,
-        &handle,
-        &splitter_netns,
-        args.veth,
-        args.mtu,
-    )
-    .await
-    .context("unable to create splitter interface pair")?;
+    let (splitter_ifindex, splitter_ifindex_peer) =
+        create_interface_pair(&handle, &splitter_netns, args.veth, None, Some(args.mtu))
+            .await
+            .context("unable to create splitter interface pair")?;
 
-    configure_interface(system_ifindex_peer, &system_handle, false, true)
+    configure_interface(&system_handle, system_ifindex_peer, false, true)
         .await
         .context("unable to configure system peer interface")?;
-    configure_interface(splitter_ifindex_peer, &splitter_handle, true, false)
+    configure_interface(&splitter_handle, splitter_ifindex_peer, true, false)
         .await
         .context("unable to activate splitter peer interface")?;
 
@@ -359,10 +341,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    configure_interface(splitter_ifindex, &handle, true, true)
+    configure_interface(&handle, splitter_ifindex, true, true)
         .await
         .context("unable to activate splitter interface")?;
-    configure_interface(system_ifindex, &handle, true, true)
+    configure_interface(&handle, system_ifindex, true, true)
         .await
         .context("unable to activate system interface")?;
 
