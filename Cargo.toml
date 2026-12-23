@@ -12,6 +12,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 daemonize = "0.5.0"
 futures-util = "0.3.34"
 libbpf-rs = "0.27.2"
+netlink-packet-core = "0.9.0"
+netlink-packet-route = "0.34.0"
 rtnetlink = "0.24.0"
 rustix = { version = "1.1.6", features = ["thread"] }
 sd-notify = { path = "third_party/sd-notify" }

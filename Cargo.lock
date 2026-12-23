@@ -514,6 +514,8 @@ dependencies = [
  "futures-util",
  "libbpf-cargo",
  "libbpf-rs",
+ "netlink-packet-core",
+ "netlink-packet-route",
  "rtnetlink",
  "rustix",
  "sd-notify",
