@@ -101,7 +101,7 @@ mod nkxlat {
 }
 
 async fn create_interface_pair<T: AsRawFd>(
-    handle: &rtnetlink::Handle,
+    handle: &mut rtnetlink::Handle,
     netns: &T,
     veth: bool,
     ifname_peer: Option<&str>,
@@ -136,7 +136,6 @@ async fn create_interface_pair<T: AsRawFd>(
     let mut request = NetlinkMessage::from(RouteNetlinkMessage::NewLink(message));
     request.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ECHO;
     let response = handle
-        .clone()
         .request(request)?
         .next()
         .await
@@ -160,7 +159,7 @@ async fn create_interface_pair<T: AsRawFd>(
 }
 
 async fn configure_interface(
-    handle: &rtnetlink::Handle,
+    handle: &mut rtnetlink::Handle,
     ifindex: u32,
     up: bool,
     set_addr_gen_mode: bool,
@@ -210,7 +209,7 @@ async fn main() -> anyhow::Result<()> {
     let system_netns =
         File::open("/proc/self/ns/net").context("unable to open system network namespace")?;
 
-    let (connection, system_handle, _) =
+    let (connection, mut system_handle, _) =
         new_connection().context("unable to connect to system namespace rtnetlink")?;
     tokio::spawn(connection);
 
@@ -231,7 +230,7 @@ async fn main() -> anyhow::Result<()> {
     let splitter_netns =
         File::open("/proc/self/ns/net").context("unable to open splitter network namespace")?;
 
-    let (connection, splitter_handle, _) =
+    let (connection, mut splitter_handle, _) =
         new_connection().context("unable to connect to splitter namespace rtnetlink")?;
     tokio::spawn(connection);
 
@@ -240,13 +239,13 @@ async fn main() -> anyhow::Result<()> {
             .context("unable to create internal network namespace")?;
     }
 
-    let (connection, handle, mut multicast_receiver) =
+    let (connection, mut handle, mut multicast_receiver) =
         new_multicast_connection(&[MulticastGroup::Link])
             .context("unable to connect to internal namespace rtnetlink")?;
     tokio::spawn(connection);
 
     let (system_ifindex, system_ifindex_peer) = match create_interface_pair(
-        &handle,
+        &mut handle,
         &system_netns,
         args.veth,
         Some(&args.name),
@@ -258,21 +257,32 @@ async fn main() -> anyhow::Result<()> {
             if !args.veth && e.to_io().kind() == ErrorKind::Unsupported =>
         {
             args.veth = true;
-            create_interface_pair(&handle, &system_netns, args.veth, Some(&args.name), None)
-                .await
-                .context("unable to create interface pair")?
+            create_interface_pair(
+                &mut handle,
+                &system_netns,
+                args.veth,
+                Some(&args.name),
+                None,
+            )
+            .await
+            .context("unable to create interface pair")?
         }
         r => r.context("unable to create interface pair")?,
     };
-    let (splitter_ifindex, splitter_ifindex_peer) =
-        create_interface_pair(&handle, &splitter_netns, args.veth, None, Some(args.mtu))
-            .await
-            .context("unable to create splitter interface pair")?;
+    let (splitter_ifindex, splitter_ifindex_peer) = create_interface_pair(
+        &mut handle,
+        &splitter_netns,
+        args.veth,
+        None,
+        Some(args.mtu),
+    )
+    .await
+    .context("unable to create splitter interface pair")?;
 
-    configure_interface(&system_handle, system_ifindex_peer, false, true)
+    configure_interface(&mut system_handle, system_ifindex_peer, false, true)
         .await
         .context("unable to configure system peer interface")?;
-    configure_interface(&splitter_handle, splitter_ifindex_peer, true, false)
+    configure_interface(&mut splitter_handle, splitter_ifindex_peer, true, false)
         .await
         .context("unable to activate splitter peer interface")?;
 
@@ -345,10 +355,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    configure_interface(&handle, splitter_ifindex, true, true)
+    configure_interface(&mut handle, splitter_ifindex, true, true)
         .await
         .context("unable to activate splitter interface")?;
-    configure_interface(&handle, system_ifindex, true, true)
+    configure_interface(&mut handle, system_ifindex, true, true)
         .await
         .context("unable to activate system interface")?;
 
